@@ -343,7 +343,10 @@ def advanced_range_valuation_node(state: QuantEngineState) -> QuantEngineState:
     beta = max(0.85 if is_india else 0.60, fin.get("beta", 1.0))
     r_e = r_f + (beta * erp)
     r_d = (fin["interest_expense"] / debt) if debt > 0 else r_f
-    wacc_floor = 0.10 if is_india else 0.07
+    # growth_tech platforms (asset-light, long-duration cash flows) are over-penalised
+    # by the blanket 10% EM floor. 8.5% still exceeds India's risk-free rate + a spread
+    # but avoids artificial NPV destruction on far-future terminal cash flows.
+    wacc_floor = (0.085 if cluster == "growth_tech" else 0.10) if is_india else 0.07
     wacc = max(
         wacc_floor,
         (mc / total_capital * r_e) + (debt / total_capital * r_d * (1 - tax_rate)),
@@ -391,7 +394,11 @@ def advanced_range_valuation_node(state: QuantEngineState) -> QuantEngineState:
         hist_vol = 0.30
 
     # ── Compute g_base for all paths (used in reasoning even when not in PATH A) ──
-    g_base = float(np.clip(fin["revenue_growth"] + ml_growth_mod, -0.20, 0.35))
+    # growth_tech ceiling raised to 0.55 to mirror the loosened ingestion clamp (0.65).
+    # The 10pp haircut here provides the final DCF-stability guardrail while still
+    # letting hyper-growth signals (Zomato, NVDA) flow meaningfully into valuations.
+    g_base_upper = 0.55 if cluster == "growth_tech" else 0.35
+    g_base = float(np.clip(fin["revenue_growth"] + ml_growth_mod, -0.20, g_base_upper))
     bear_g = (g_base * 0.50) if g_base >= 0 else (g_base * 1.40)
     bull_g = (g_base * 1.25) if g_base >= 0 else (g_base * 0.50)
 
@@ -451,14 +458,28 @@ def advanced_range_valuation_node(state: QuantEngineState) -> QuantEngineState:
         # ── PATH A: ML-Adjusted 7-Year DCF ────────────────────────────────
         revenue = fin.get("total_revenue", 0)
 
-        # FCF capped by both market-cap ratio AND revenue margin (15% FCF margin max)
-        # This prevents terminal value explosion for large-cap conglomerates
+        # Cluster-adaptive FCF margin cap:
+        #   growth_tech: 30% ceiling — AAPL runs ~26% FCF margins; Zomato's operating
+        #     leverage will push margins well above 15% at scale.
+        #   All others: conservative 15% to prevent terminal-value explosion in
+        #     capital-intensive or distressed structures.
+        fcf_margin_cap = 0.30 if cluster == "growth_tech" else 0.15
         max_fcf_mc = mc * 0.12
-        max_fcf_rev = revenue * 0.15 if revenue > 0 else max_fcf_mc
+        max_fcf_rev = revenue * fcf_margin_cap if revenue > 0 else max_fcf_mc
         max_fcf = min(max_fcf_mc, max_fcf_rev) if revenue > 0 else max_fcf_mc
 
-        if abs(fcf_base) > max_fcf and mc > 0:
-            fcf_base = np.sign(fcf_base) * max_fcf
+        # ── FCFF (Free Cash Flow to Firm) ─────────────────────────────────
+        # FCFF = OCF + Interest×(1−tax) − CapEx
+        # Discounting FCFF at WACC yields Enterprise Value; subtract net debt
+        # afterwards to reach Intrinsic Equity Value.
+        # The previous code used FCFE (OCF − CapEx) but then ALSO subtracted
+        # net debt at the end — double-penalising equity holders, especially
+        # for leveraged companies where interest is a non-trivial add-back.
+        int_expense_val = fin.get("interest_expense", 0)
+        fcff_base = ocf + (int_expense_val * (1 - tax_rate)) - capex
+
+        if abs(fcff_base) > max_fcf and mc > 0:
+            fcff_base = float(np.sign(fcff_base) * max_fcf)
 
         scenario_params = {
             "Bear": {"g": bear_g + min(s_m, 0), "W": wacc * 1.25, "t_g": 0.015},
@@ -471,25 +492,58 @@ def advanced_range_valuation_node(state: QuantEngineState) -> QuantEngineState:
             g, W, t_g = p["g"], p["W"], p["t_g"]
             if W <= t_g:
                 W = t_g + 0.02
-            pv_fcf = 0.0
-            curr_fcf = float(fcf_base)
+            pv_fcff = 0.0
+            curr_fcff = float(fcff_base)
             for t in range(1, DCF_YEARS + 1):
-                curr_fcf *= 1 + g
-                pv_fcf += curr_fcf / ((1 + W) ** t)
-            tv = (curr_fcf * (1 + t_g)) / (W - t_g)
+                curr_fcff *= 1 + g
+                pv_fcff += curr_fcff / ((1 + W) ** t)
+            tv = (curr_fcff * (1 + t_g)) / (W - t_g)
             pv_tv = tv / ((1 + W) ** DCF_YEARS)
-            eq_val = pv_fcf + pv_tv - (debt - cash)
+            # EV = PV of FCFFs + PV of Terminal Value
+            # Equity Value = EV − Net Debt
+            ent_val = pv_fcff + pv_tv
+            eq_val = ent_val - (debt - cash)
             scenarios[name] = max(0.0, eq_val / shares if shares > 0 else 0)
 
     floor, target, ceiling = scenarios["Bear"], scenarios["Base"], scenarios["Bull"]
 
-    # ── EV/EBITDA Relative-Value Anchor (55% DCF / 45% market observable) ──
+    # ── Relative-Value Anchor ─────────────────────────────────────────────
+    # growth_tech: blend EV/EBITDA-implied price with P/S-implied price.
+    #   Asset-light platforms (Zomato, early AAPL era) have compressed EBITDA while
+    #   revenue and market-share dominate investor sentiment — P/S anchors capture this.
+    # All other clusters: standard EV/EBITDA anchor only.
     try:
-        ebitda_val = fin["ebit"] / 0.75
+        ebitda_val = fin["ebit"] / 0.75  # reverse D&A haircut to approximate EBITDA
         ev_mult = fin.get("ev_ebitda", 0)
-        if ebitda_val > 0 and ev_mult and ev_mult > 0:
+        ps_ratio = fin.get("price_to_sales", 0)
+        revenue = fin.get("total_revenue", 0)
+
+        if (
+            cluster == "growth_tech"
+            and ps_ratio
+            and ps_ratio > 0
+            and revenue > 0
+            and shares > 0
+        ):
+            ps_implied_price = (revenue / shares) * ps_ratio
+            if ebitda_val > 0 and ev_mult and ev_mult > 0:
+                # 50 / 50 blend of EV/EBITDA and P/S anchors
+                ev_implied_equity = max(0.0, ebitda_val * ev_mult - debt + cash)
+                ev_implied_price = ev_implied_equity / shares
+                anchor_price = 0.50 * ev_implied_price + 0.50 * ps_implied_price
+            else:
+                # Pure P/S when EBITDA is negative or unavailable (early-stage platforms)
+                anchor_price = ps_implied_price
+            anchor_price = float(np.clip(anchor_price, cur_p * 0.10, cur_p * 10.0))
+            # growth_tech: 60% DCF intrinsic / 40% market observable
+            floor = 0.60 * floor + 0.40 * (anchor_price * 0.80)
+            target = 0.60 * target + 0.40 * anchor_price
+            ceiling = 0.60 * ceiling + 0.40 * (anchor_price * 1.25)
+
+        elif ebitda_val > 0 and ev_mult and ev_mult > 0:
+            # Standard EV/EBITDA-only anchor for cyclical / financials
             implied_ev = ebitda_val * ev_mult
-            implied_equity = max(0, implied_ev - debt + cash)
+            implied_equity = max(0.0, implied_ev - debt + cash)
             anchor_price = float(
                 np.clip(
                     implied_equity / shares if shares > 0 else cur_p,
@@ -513,11 +567,13 @@ def advanced_range_valuation_node(state: QuantEngineState) -> QuantEngineState:
     # ── Returns & Risk-Reward ─────────────────────────────────────────────
     downside = (floor - cur_p) / cur_p if cur_p > 0 else 0
     upside = (ceiling - cur_p) / cur_p if cur_p > 0 else 0
-    rr_ratio = (
-        "Positive (No Bear Floor Found)"
-        if downside >= 0
-        else round(upside / abs(downside), 2)
-    )
+    if downside >= 0:
+        rr_ratio = "Positive Momentum (No Downside Floor)"
+    elif upside <= 0:
+        # Both bear and bull targets are below current price — broken upside signal
+        rr_ratio = "Negative Horizon / Asymmetric Downside"
+    else:
+        rr_ratio = round(upside / abs(downside), 2)
 
     # ── Model Confidence ──────────────────────────────────────────────────
     model_confidence, data_quality_notes = _compute_confidence(

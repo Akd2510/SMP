@@ -71,9 +71,11 @@ def data_ingestion_node(state: QuantEngineState) -> QuantEngineState:
         ebit = info.get("operatingMargins", 0.1) * info.get("totalRevenue", 0)
 
     op_margin = info.get("operatingMargins", 0.1)
-    # BUG FIX 1: clamp rev_growth — yfinance can return 1.0+ (e.g. NVDA at 120% YoY).
-    # Unclamped, this makes FCF compound by >10x over the DCF window → absurd targets.
-    rev_growth = float(np.clip(info.get("revenueGrowth", 0.05), -0.25, 0.40))
+    # Clamp rev_growth to prevent fully uncapped DCF explosion while still preserving
+    # hyper-growth signals (NVDA, Zomato etc.) that legitimately trade above 40% YoY.
+    # The valuation node applies a second, cluster-adaptive clamp before the DCF loop,
+    # so raising this ceiling to 0.65 merely stops data from being erased at ingestion.
+    rev_growth = float(np.clip(info.get("revenueGrowth", 0.05), -0.25, 0.65))
     roe = info.get("returnOnEquity", 0.1)
     pe_forward = info.get("forwardPE", 15)
     ev_ebitda = info.get("enterpriseToEbitda", 10)
